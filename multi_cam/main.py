@@ -1,3 +1,9 @@
+#@Author: Akash Manna
+#@Date: 21/02/2026
+"""
+python main.py --video1 /data/dataset/demo_video/output.mp4 --video2 /data/dataset/demo_video/output.mp4
+"""
+
 import torch
 import numpy as np
 import cv2
@@ -120,7 +126,7 @@ def main(opts):
     print("Initializing shared YOLO model...")
     shared_yolo = YOLODetector(
         # "/data/dataset/weights/base_weight/weights/best_wo_specialised_training.pt", 
-        "/data/dataset/weights/opervu_seg_46SIs_211125/opervu_46SIs_21112025_2/weights/best.pt",
+        "/data/dataset/weights/opervu_seg_46SIs_211125_latest_simlab/opervu_46SIs_21112025_2/weights/best.pt",
         conf_thres=0.45,
         iou_thres=0.25,
         imgsz= 2496

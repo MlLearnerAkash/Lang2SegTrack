@@ -134,6 +134,7 @@ class MultiCameraTracker:
             for j in range(i + 1, self.num_sources):
                 # Match tracks with IOU
                 matched = {}
+                #TODO: Need to implement YOLO feature based association
                 matches, unmatches_i, unmatches_j = associate_detections_to_trackers(
                     proj_tracks[i], proj_tracks[j], iou_threshold=self.iou_thres
                 )
