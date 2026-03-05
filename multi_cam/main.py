@@ -214,11 +214,12 @@ def main(opts):
             per_frame_class_count.append(class_count)
 
             #NOTE:testing framedata_manager
-            bboxes, obj_ids= tracker.get_current_frame_bboxes_and_ids()
+            bboxes, obj_ids, feats= tracker.get_current_frame_bboxes_and_ids()
             if len(bboxes)>0 and len(obj_ids)>0:
-                tracks_array = np.zeros((len(bboxes), 5))
-                for idx, (bbox, obj_id) in enumerate(zip(bboxes, obj_ids)):
-                    tracks_array[idx]= [bbox[0], bbox[1], bbox[0]+bbox[2], bbox[1]+bbox[3], obj_id]
+                tracks_array = np.zeros((len(bboxes), 5+len(feats[0])))
+                for idx, (bbox, obj_id, feat) in enumerate(zip(bboxes, obj_ids, feats)):
+                    tracks_array[idx, 0:5]= [bbox[0], bbox[1], bbox[0]+bbox[2], bbox[1]+bbox[3], obj_id]
+                    tracks_array[idx, 5:]=feat
                 all_tracks.append(tracks_array)
             else:
                 all_tracks.append(np.empty((0, 5)))

@@ -1,5 +1,5 @@
 import numpy as np
-# from sort import associate_detections_to_trackers
+from scipy.spatial.distance import cdist
 def linear_assignment(cost_matrix):
     try:
         import lap
@@ -33,11 +33,16 @@ def iou_batch(bb_test, bb_gt):
         - wh
     )
     return o
-def associate_detections_to_trackers(detections, trackers, iou_threshold=0.3):
+def associate_detections_to_trackers(detections, trackers, iou_threshold=0.3,
+                                      w_iou=0.5, w_feat=0.5):
     """
-    Assigns detections to tracked object (both represented as bounding boxes)
+    Assigns detections to tracked objects using a combined IoU + ReID feature cost.
 
-    Returns 3 lists of matches, unmatched_detections and unmatched_trackers
+    Each row in detections/trackers is [x1, y1, x2, y2, obj_id, feat_0, feat_1, ...].
+    Columns 0:4 are used for IoU; columns 5: are the ReID feature vector.
+    Falls back to pure IoU when no features are present.
+
+    Returns 3 lists of matches, unmatched_detections and unmatched_trackers.
     """
     if len(trackers) == 0:
         return (
@@ -46,27 +51,47 @@ def associate_detections_to_trackers(detections, trackers, iou_threshold=0.3):
             np.empty((0, 5), dtype=int),
         )
 
-    iou_matrix = iou_batch(detections, trackers)
+    # --- IoU matrix (works on full rows; iou_batch only reads cols 0-3) ---
+    iou_matrix = iou_batch(detections, trackers)   # shape: (N_det, N_trk)
 
-    if min(iou_matrix.shape) > 0:
-        a = (iou_matrix > iou_threshold).astype(np.int32)
-        if a.sum(1).max() == 1 and a.sum(0).max() == 1:
-            matched_indices = np.stack(np.where(a), axis=1)
-        else:
-            matched_indices = linear_assignment(-iou_matrix)
+    # --- Feature cosine-distance matrix (cols 5:) ---
+    has_features = detections.shape[1] > 5 and trackers.shape[1] > 5
+    if has_features:
+        det_feats = detections[:, 5:].astype(np.float32)
+        trk_feats = trackers[:, 5:].astype(np.float32)
+
+        # L2-normalise rows
+        det_feats = det_feats / (np.linalg.norm(det_feats, axis=1, keepdims=True) + 1e-6)
+        trk_feats = trk_feats / (np.linalg.norm(trk_feats, axis=1, keepdims=True) + 1e-6)
+
+        # Cosine distance → [0, 1]  (0 = identical, 1 = orthogonal / opposite)
+        feat_dist = cdist(det_feats, trk_feats, metric='cosine').clip(0, 1)
+
+        # Combined cost: gate pairs with zero IoU (no spatial overlap)
+        iou_cost  = 1.0 - iou_matrix
+        cost_matrix = w_iou * iou_cost + w_feat * feat_dist
+        cost_matrix[iou_matrix <= 0] = 1e9     # hard gate: no overlap → never match
+    else:
+        # Fallback to pure IoU cost (original behaviour)
+        cost_matrix = 1.0 - iou_matrix
+        cost_matrix[iou_matrix <= 0] = 1e9
+
+    # --- Optimal assignment ---
+    if min(cost_matrix.shape) > 0:
+        matched_indices = linear_assignment(cost_matrix)
     else:
         matched_indices = np.empty(shape=(0, 2))
 
     unmatched_detections = []
-    for d, det in enumerate(detections):
+    for d in range(len(detections)):
         if d not in matched_indices[:, 0]:
             unmatched_detections.append(d)
     unmatched_trackers = []
-    for t, trk in enumerate(trackers):
+    for t in range(len(trackers)):
         if t not in matched_indices[:, 1]:
             unmatched_trackers.append(t)
 
-    # filter out matched with low IOU
+    # Reject pairs where IoU is still below threshold
     matches = []
     for m in matched_indices:
         if iou_matrix[m[0], m[1]] < iou_threshold:

@@ -679,12 +679,27 @@ class Sort(object):
             return class_count
 
     def get_current_frame_bboxes_and_ids(self):
-        """Get current frame's bboxes and object IDs"""
-        # latest_frame = self.frame_data_manager.get_latest_frame()
-        # if latest_frame:
-        #     return latest_frame.get_bboxes(), latest_frame.get_obj_ids()
-        # return [], []
-        return self.frame_data_manager.get_current_bboxes_and_ids()
+        """Get current frame's bboxes, object IDs, and freshly extracted YOLO ReID features.
+
+        Returns:
+            bboxes   (List[List[float]]): [[x1,y1,x2,y2], ...] for each tracked object
+            obj_ids  (List[int])        : corresponding object IDs
+            features (np.ndarray)       : shape (N, C*roi_h*roi_w), one row per object;
+                                          empty array if no objects or no raw frame cached.
+        """
+        bboxes, obj_ids = self.frame_data_manager.get_current_bboxes_and_ids()
+
+        if len(bboxes) == 0 or not hasattr(self, 'current_raw_frame') or self.current_raw_frame is None:
+            return bboxes, obj_ids, np.array([])
+
+        # bboxes from FrameData are stored as [x, y, w, h] (xywh format),
+        # extract_features_from_boxes expects [x1, y1, x2, y2]
+        xyxy_boxes = [[b[0], b[1], b[0] + b[2], b[1] + b[3]] for b in bboxes]
+
+        with torch.no_grad():
+            features = self.extract_features_from_boxes(self.current_raw_frame, xyxy_boxes)
+
+        return bboxes, obj_ids, features
     def print_current_frame_info(self):
         """Print current frame detection info"""
         current_frame = self.frame_data_manager.get_current_frame_data()
@@ -842,6 +857,7 @@ class Sort(object):
         if not ret:
             return False
         
+        self.current_raw_frame = frame.copy()  # unmodified frame for feature extraction
         self.frame_display = frame.copy()
         predictor= self.predictor
         state= self.state
