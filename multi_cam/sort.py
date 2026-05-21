@@ -156,6 +156,7 @@ class Sort(object):
         self.incision_area = None
         self.object_track_history = {}
         self.classwise_count = defaultdict(lambda: {"IN": 0, "OUT": 0})
+        self.frame_events = []  # (obj_id, direction, category) events for current frame
 
         self.input_queue = queue.Queue()
         self.drawing = False
@@ -822,10 +823,12 @@ class Sort(object):
             
             if is_inside_now and not was_inside:
                 self.classwise_count[category_name]["IN"] += 1
+                self.frame_events.append((obj_id, "IN", category_name))
                 print(f"  {category_name} obj_{obj_id} ENTERED incision (IN count: {self.classwise_count[category_name]['IN']})")
                 
             elif not is_inside_now and was_inside:
                 self.classwise_count[category_name]["OUT"] += 1
+                self.frame_events.append((obj_id, "OUT", category_name))
                 print(f"  {category_name} obj_{obj_id} EXITED incision (OUT count: {self.classwise_count[category_name]['OUT']})")
 
    
@@ -843,6 +846,17 @@ class Sort(object):
                        tuple(self.incision_area[0]), 
                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
     
+    def get_frame_events(self):
+        """Return and clear the per-frame IN/OUT events list.
+
+        Returns:
+            list[tuple[int, str, str]]: List of (obj_id, direction, category) events
+                                        that occurred in the current frame only.
+        """
+        events = self.frame_events.copy()
+        self.frame_events.clear()
+        return events
+
     def draw_counting_stats(self, frame):
         if self.incision_area is None:
             return

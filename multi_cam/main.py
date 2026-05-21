@@ -39,6 +39,7 @@ import sort
 import json
 # import utilities
 import homography_tracker
+import global_counter
 from models.yolo.detection import YOLODetector
 from models.sam2.sam import SAM
 from concurrent.futures import ThreadPoolExecutor
@@ -434,6 +435,13 @@ def main(opts):
         (out_dir / "frames").mkdir(exist_ok=True)
         (out_dir / "class_counts").mkdir(exist_ok=True)
 
+    # Create global class counts output directory
+    global_counts_dir = Path("./output/global_class_counts")
+    global_counts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Initialize global counter for deduplicated IN/OUT counting
+    global_counter_manager = global_counter.GlobalCountManager()
+
     # Create trackers with shared models
     trackers = [
         sort.Sort(
@@ -559,7 +567,28 @@ def main(opts):
         # Update global tracker with tracks from all cameras
         if len(all_tracks) == len(trackers):
             global_ids = global_tracker.update(all_tracks)
-            
+
+            # --- Global-ID-based IN/OUT counting (deduplicated across cameras) ---
+            frame_events = [tracker.get_frame_events() for tracker in trackers]
+            global_counts = global_counter_manager.update(global_ids, frame_events)
+
+            # Write global per-frame counts to JSON
+            global_counts_data = {
+                "frame_number": frame_count,
+                "classes": {}
+            }
+            for category, counts in global_counts.items():
+                global_counts_data["classes"][category] = {
+                    "IN": counts["IN"],
+                    "OUT": counts["OUT"],
+                    "total": counts["IN"] + counts["OUT"]
+                }
+            if not global_counts:
+                global_counts_data["classes"]["clamp"] = {"IN": 0, "OUT": 0, "total": 0}
+            global_count_path = global_counts_dir / f"counts_.json"
+            with open(global_count_path, 'w') as f:
+                json.dump(global_counts_data, f, indent=2)
+
             # Log global tracking results
             print(f"\n{'='*50}")
             print(f"Frame {frame_count} - Global Tracking Results:")
@@ -571,6 +600,8 @@ def main(opts):
                     print(f"  Local ID -> Global ID mapping:")
                     for local_id, global_id in local_to_global.items():
                         print(f"    Local ID {local_id} -> Global ID {global_id}")
+            if global_counts:
+                print(f"\n  Global counts (deduplicated): {global_counts}")
 
         homography_dict = {
         (0, 1): cam4_H_cam1,
