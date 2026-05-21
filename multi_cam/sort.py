@@ -96,7 +96,7 @@ class Sort(object):
                  video_path:str="", output_path:str="", use_txt_prompt:bool=False, max_frames:int=60,
                  first_prompts: list | None = None, save_video=True, device="cuda:0", mode="realtime",
                  yolo_path= "/data/dataset/weights/base_weight/weights/best_wo_specialised_training.pt",
-                 conservativeness="high", shared_yolo=None, shared_sam=None, shared_gdino=None):
+                 conservativeness="high", shared_yolo=None, shared_sam=None, shared_gdino=None, frame_buffer= {}):
         self.sam_type = sam_type
         self.model_path = model_path
         self.video_path = video_path
@@ -107,6 +107,7 @@ class Sort(object):
         self.device = device
         self.mode = mode
         self.yolo_path = yolo_path
+        self.frame_buffer= frame_buffer
         if self.mode == 'img' and not use_txt_prompt:
             raise ValueError("In 'img' mode, use_txt_prompt must be True")
 
@@ -148,7 +149,7 @@ class Sort(object):
         else:
             self.prompts = {'prompts': [], 'labels': [], 'scores': []}
         self.iou_threshold = 0.3
-        self.detection_frequency = 30
+        self.detection_frequency = 1#30
         self.object_labels = {}
         self.last_known_bboxes = {}
 
@@ -361,7 +362,8 @@ class Sort(object):
         with torch.no_grad():
             results = self.yolo.model(frame)
         
-        feature_maps = self.feature_maps.cpu().to(torch.float32)
+        feature_maps = self.feature_maps.detach().cpu().to(torch.float32)
+        self.feature_maps = None  # release CUDA tensor immediately
         fmap_h, fmap_w = feature_maps.shape[2], feature_maps.shape[3]
         
         orig_h, orig_w = frame.shape[:2]
@@ -750,29 +752,38 @@ class Sort(object):
     def initialize_tracking(self):
         """Initialize tracking state without starting the main loop"""
         self.predictor = self.sam.video_predictor
-        
-        if self.mode == "video":
-            self.cap = cv2.VideoCapture(self.video_path)
-            ret, self.first_frame = self.cap.read()
-            if not ret:
-                raise RuntimeError(f"Could not read from {self.video_path}")
+
+        if self.mode == "video" or self.mode== "realtime":
+            # Check if video_path is a CameraStreamCapture object (live camera) or a file path
+            if hasattr(self.video_path, 'read') and hasattr(self.video_path, 'isOpened'):
+                # This is a camera object (CameraStreamCapture), use it directly
+                self.cap = self.video_path
+                ret, self.first_frame = self.cap.read()
+                if not ret:
+                    raise RuntimeError("Could not read first frame from camera")
+            else:
+                # This is a file path string, use cv2.VideoCapture
+                self.cap = cv2.VideoCapture(self.video_path)
+                ret, self.first_frame = self.cap.read()
+                if not ret:
+                    raise RuntimeError(f"Could not read from {self.video_path}")
         else:
             raise ValueError("Only 'video' mode supported for frame-by-frame processing")
-        
+
         self.height, self.width = self.first_frame.shape[:2]
-        
+
         if self.save_video:
             self.writer = imageio.get_writer(self.output_path, fps=5)
         else:
             self.writer = None
-        
+
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
             self.state = self.predictor.init_state_from_numpy_frames(
-                [self.first_frame], 
-                offload_state_to_cpu=False, 
+                [self.first_frame],
+                offload_state_to_cpu=True,
                 offload_video_to_cpu=False
             )
-        
+
         self.initialized = True
     
     def is_inside_incision(self, bbox):
@@ -870,6 +881,12 @@ class Sort(object):
             if self.current_text_prompt is not None:
                 current_frame_num = state['num_frames'] - 1
                 
+                self.frame_buffer[current_frame_num] = frame.copy()
+                # Prune old entries beyond the lookback window
+                prune_before = current_frame_num - 10
+                for k in [k for k in self.frame_buffer if k < prune_before]:
+                    del self.frame_buffer[k]
+
                 if current_frame_num % self.detection_frequency == 0 or self.last_text_prompt is None:
                     print(f"\n🔍 Running detection on last 5 frames (current: {current_frame_num})")
                     
@@ -881,34 +898,61 @@ class Sort(object):
                     frame_detections = {}  # Store detections by frame
                     
                     # Save current position
-                    current_pos = self.cap.get(cv2.CAP_PROP_POS_FRAMES)
+                    if self.mode == "realtime":
+                        # Use in-memory buffer — no seeking required
+                        for frame_idx in range(start_frame, current_frame_num + 1):
+                            lookback_frame = self.frame_buffer.get(frame_idx)
+                            if lookback_frame is None:
+                                continue
+
+                            detection = self.yolo.detect([lookback_frame], classes=classes if classes is not None else [i for i in range(len(self.yolo.names))])[0]
+                            scores = detection['scores'].cpu().numpy()
+                            labels = detection['labels']
+                            boxes = detection['boxes'].cpu().numpy().tolist()
+
+                            filter_mask = scores > 0.3
+                            valid_boxes = np.array(boxes, dtype=np.int32)[filter_mask]
+                            valid_labels = np.array(labels)[filter_mask]
+
+                            detection_count = len(valid_boxes)
+                            detection_counts.append(detection_count)
+
+                            frame_detections[frame_idx] = {
+                                'boxes': valid_boxes,
+                                'labels': valid_labels,
+                                'count': detection_count
+                            }
+                    else:
+                        # Video file: seek back and re-read frames
+                        current_pos = self.cap.get(cv2.CAP_PROP_POS_FRAMES)
+
+                        for frame_idx in range(start_frame, current_frame_num + 1):
+                            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                            ret, lookback_frame = self.cap.read()
+                            if not ret:
+                                continue
+
+                            detection = self.yolo.detect([lookback_frame], classes=classes if classes is not None else [i for i in range(len(self.yolo.names))])[0]
+                            scores = detection['scores'].cpu().numpy()
+                            labels = detection['labels']
+                            boxes = detection['boxes'].cpu().numpy().tolist()
+
+                            filter_mask = scores > 0.3
+                            valid_boxes = np.array(boxes, dtype=np.int32)[filter_mask]
+                            valid_labels = np.array(labels)[filter_mask]
+
+                            detection_count = len(valid_boxes)
+                            detection_counts.append(detection_count)
+
+                            frame_detections[frame_idx] = {
+                                'boxes': valid_boxes,
+                                'labels': valid_labels,
+                                'count': detection_count
+                            }
+
+                        # Restore position
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
                     
-                    for frame_idx in range(start_frame, current_frame_num + 1):
-                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-                        ret, lookback_frame = self.cap.read()
-                        if not ret:
-                            continue
-                        
-                        detection = self.yolo.detect([lookback_frame], classes=classes if classes is not None else [i for i in range(len(self.yolo.names))])[0] #, 
-                        scores = detection['scores'].cpu().numpy()
-                        labels = detection['labels']
-                        boxes = detection['boxes'].cpu().numpy().tolist()
-                        
-                        filter_mask = scores > 0.3
-                        valid_boxes = np.array(boxes, dtype=np.int32)[filter_mask]
-                        valid_labels = np.array(labels)[filter_mask]
-                        
-                        detection_count = len(valid_boxes)
-                        detection_counts.append(detection_count)
-                        
-                        frame_detections[frame_idx] = {
-                            'boxes': valid_boxes,
-                            'labels': valid_labels,
-                            'count': detection_count
-                        }
-                    
-                    # Restore position
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
                     
                     # Step 2: Calculate MODE (most frequent detection count)
                     if len(detection_counts) > 0:
@@ -941,7 +985,7 @@ class Sort(object):
                     # Step 4: Check if we need to add new tracks
                     if self.last_text_prompt != self.current_text_prompt:
                         # First time detection - use current frame
-                        detection = self.yolo.detect([frame], classes=[14])[0]
+                        detection = self.yolo.detect([frame], classes=classes)[0]
                         scores = detection['scores'].cpu().numpy()
                         labels = detection['labels']
                         boxes = detection['boxes'].cpu().numpy().tolist()
@@ -966,10 +1010,17 @@ class Sort(object):
                             if len(mode_boxes) > 0:
                                 print(f"  🔍 Feature matching {len(mode_boxes)} detections from frame {frame_with_mode}...")
                                 
-                                # Re-read the frame with mode count for feature extraction
-                                self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_with_mode)
-                                ret, mode_frame = self.cap.read()
-                                self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)  # Restore immediately
+                                # # Re-read the frame with mode count for feature extraction
+                                # self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_with_mode)
+                                # ret, mode_frame = self.cap.read()
+                                # self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)  # Restore immediately
+                                if self.mode == "realtime":
+                                    mode_frame = self.frame_buffer.get(frame_with_mode)
+                                    ret = mode_frame is not None
+                                else:
+                                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_with_mode)
+                                    ret, mode_frame = self.cap.read()
+                                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
                                 
                                 if ret:
                                     mode_masks, mask_scores = self.convert_boxes_to_masks(mode_frame, mode_boxes)
@@ -987,6 +1038,34 @@ class Sort(object):
                                         self.add_new = True
                                     else:
                                         print(f"  ℹ️ All detections matched existing tracks")
+                    # elif mode_detection_count == existing_track_count and existing_track_count > 0:
+                    #     print(f"  🔄 Refreshing {existing_track_count} existing tracks with fresh detections")
+
+                    #     if frame_with_mode is not None:
+                    #         mode_boxes = frame_detections[frame_with_mode]['boxes']
+                    #         mode_labels = frame_detections[frame_with_mode]['labels']
+
+                    #         if len(mode_boxes) > 0 and len(mode_boxes) == existing_track_count:
+                    #             if self.mode == "realtime":
+                    #                 mode_frame = self.frame_buffer.get(frame_with_mode)
+                    #                 ret = mode_frame is not None
+                    #             else:
+                    #                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_with_mode)
+                    #                 ret, mode_frame = self.cap.read()
+                    #                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
+
+                    #             if ret:
+                    #                 mode_masks, mask_scores = self.convert_boxes_to_masks(mode_frame, mode_boxes)
+                    #                 new_features = self.extract_features_from_boxes(mode_frame, mode_boxes)
+
+                    #                 # Replace all prompts with fresh detection masks (order preserved = obj_ids preserved)
+                    #                 self.prompts['prompts'] = list(mode_masks)
+                    #                 self.prompts['labels'] = list(mode_labels)
+                    #                 self.prompts['scores'] = [None] * len(mode_masks)
+                    #                 self.add_new = True
+                    #                 print(f"  ✅ Refreshed all {len(mode_masks)} tracks with fresh detection masks")
+                    #         else:
+                    #             print(f"  ℹ️ Detection count mismatch — skipping refresh")
                     else:
                         print(f"  ✓ Track count OK: {existing_track_count} tracks >= {mode_detection_count} mode detections")
 
@@ -1019,6 +1098,8 @@ class Sort(object):
                 if len(state["output_dict"]["non_cond_frame_outputs"]) != 0:
                     predictor.append_frame_as_cond_frame(state, state["num_frames"] - 2)
                 predictor.release_old_frames(state)
+                gc.collect()
+                torch.cuda.empty_cache()
         return frame, class_count, True
 
 
@@ -1030,6 +1111,7 @@ class Sort(object):
             self.writer.close()
         if hasattr(self, 'predictor') and hasattr(self, 'state'):
             del self.predictor, self.state
+        self.frame_buffer.clear()
         gc.collect()
         torch.clear_autocast_cache()
         torch.cuda.empty_cache()

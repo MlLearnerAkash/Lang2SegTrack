@@ -118,6 +118,11 @@ def modify_bbox_source(bboxes, homography):
         np.ndarray: Modified bounding boxes.
     """
 
+    if len(bboxes) == 0:
+        # Preserve column count when input is empty
+        n_cols = bboxes.shape[1] if bboxes.ndim == 2 else 5
+        return np.empty((0, n_cols))
+
     bboxes_ = list()
 
     for bbox in bboxes:
